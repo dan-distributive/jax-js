@@ -1187,6 +1187,9 @@ export class Array extends Tracer {
       [Primitive.LU]: Array.#routine(Primitive.LU),
       [Primitive.JacobiEigh]: Array.#routine(Primitive.JacobiEigh),
       [Primitive.Fft]: Array.#routine(Primitive.Fft),
+      [Primitive.DotProductAttention]: Array.#routine(
+        Primitive.DotProductAttention,
+      ),
       [Primitive.Jit](args, { jaxpr }) {
         if (jaxpr.inBinders.length !== args.length) {
           throw new Error(
@@ -1414,6 +1417,10 @@ export function pureArray(x: TracerValue): Tracer {
 }
 
 class EvalTrace extends Trace {
+  allowsFusedAttention(): boolean {
+    return true;
+  }
+
   // No boxing in Tracers needed.
   pure = (x: TracerValue) => pureArray(x);
   lift = (x: Tracer) => x;

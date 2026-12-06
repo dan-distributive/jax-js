@@ -9,6 +9,7 @@ import {
   ShaderInfo,
 } from "./codegen";
 import { DType, isFloatDtype } from "../../alu";
+import { createAttentionShader } from "./attention";
 import { UnsupportedRoutineError } from "../../backend";
 import {
   Routine,
@@ -1372,6 +1373,8 @@ export function createRoutineShader(
       return createJacobiEigh(device, routine.type, routine.params);
     case Routines.Fft:
       return createFft(device, routine.type, routine.params);
+    case Routines.Attention:
+      return createAttentionShader(device, routine);
     default:
       throw new UnsupportedRoutineError(routine.name, "webgpu");
   }

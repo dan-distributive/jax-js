@@ -1,7 +1,7 @@
 /** @file Core library internals and interpreter stack, based on Autodidax. */
 
 import { AluGroup, AluOp, DType, isFloatDtype, promoteTypes } from "../alu";
-import { Routines, type ScatterParams } from "../routine";
+import { type AttentionParams, Routines, type ScatterParams } from "../routine";
 import { type Pair } from "../shape";
 import {
   JsTreeDef,
@@ -97,6 +97,7 @@ export enum Primitive {
   LU = "lu", // LU decomposition with partial pivoting
   JacobiEigh = "jacobi_eigh", // Symmetric eigendecomposition via Jacobi rotations
   Fft = "fft", // Complex FFT along the final axis
+  DotProductAttention = "dot_product_attention",
 
   // JIT compilation
   Jit = "jit",
@@ -134,6 +135,7 @@ interface PrimitiveParamsImpl extends Record<Primitive, Record<string, any>> {
   [Primitive.TriangularSolve]: { unitDiagonal: boolean };
   [Primitive.JacobiEigh]: { maxSweeps: number; tolerance: number };
   [Primitive.Fft]: { factors: number[]; inverse: boolean };
+  [Primitive.DotProductAttention]: AttentionParams;
   [Primitive.Jit]: { name: string; jaxpr: Jaxpr; numConsts: number };
 }
 
@@ -161,6 +163,7 @@ export const routinePrimitives = new Map([
   [Primitive.LU, Routines.LU],
   [Primitive.JacobiEigh, Routines.JacobiEigh],
   [Primitive.Fft, Routines.Fft],
+  [Primitive.DotProductAttention, Routines.Attention],
 ]);
 
 export function add(x: TracerValue, y: TracerValue) {
@@ -597,6 +600,15 @@ export function fft(
   return bind(Primitive.Fft, [real, imag], params);
 }
 
+export function dotProductAttention(
+  query: TracerValue,
+  key: TracerValue,
+  value: TracerValue,
+  params: AttentionParams,
+) {
+  return bind1(Primitive.DotProductAttention, [query, key, value], params);
+}
+
 export function sort(x: TracerValue) {
   const nd = ndim(x);
   if (nd === 0) throw new Error("sort: requires at least 1D input");
@@ -685,6 +697,11 @@ export abstract class Trace {
     tracers: Tracer[],
     params: PrimitiveParams<P>,
   ): Tracer[];
+
+  /** Eval and jaxpr traces can run the fused attention routine. */
+  allowsFusedAttention(): boolean {
+    return false;
+  }
 }
 
 /** Internal representation of an array value. */
@@ -1361,6 +1378,11 @@ function findTopTrace(xs: TracerValue[]): Trace {
     topMain = dynamicTrace;
   }
   return new topMain.traceType(topMain);
+}
+
+/** True when attention may dispatch the fused routine instead of einsum. */
+export function fusedAttentionTrace(args: TracerValue[]): boolean {
+  return findTopTrace(args).allowsFusedAttention();
 }
 
 export function fullRaise(trace: Trace, val: TracerValue): Tracer {
