@@ -99,6 +99,15 @@ export enum Routines {
    * factorization of the FFT dimension.
    */
   Fft = "Fft",
+
+  /**
+   * Fused scaled dot-product attention.
+   *
+   * Inputs are query `[B, L, N, H]`, key `[B, S, Kv, H]`, and value with the
+   * same shape as key. `N` must be divisible by `Kv`. The output is
+   * `[B, L, N, H]`. Scores are computed in the kernel and are not stored.
+   */
+  Attention = "Attention",
 }
 
 /** Operation applied when scattering an update into its destination. */
@@ -113,6 +122,11 @@ export interface ScatterParams {
   axis: number[];
   outDim: number;
   uniqueIndices: boolean;
+}
+
+export interface AttentionParams {
+  scale: number;
+  causal: boolean;
 }
 
 export interface RoutineType {
@@ -154,6 +168,8 @@ export function runCpuRoutine(
       return runJacobiEigh(type, inputAr, outputAr, routine.params);
     case Routines.Fft:
       return runFft(type, inputAr, outputAr, routine.params);
+    case Routines.Attention:
+      return runAttention(type, inputAr, outputAr, routine.params);
     default:
       name satisfies never; // Exhaustiveness check
   }
@@ -178,8 +194,68 @@ ${runCholesky.toString()}
 ${runLU.toString()}
 ${runJacobiEigh.toString()}
 ${runFft.toString()}
+${runAttention.toString()}
 const __minify_safe_runCpuRoutine = ${runCpuRoutine.name};
 `;
+}
+
+function runAttention(
+  type: RoutineType,
+  [query, key, value]: DataArray[],
+  [out]: DataArray[],
+  params: AttentionParams,
+) {
+  const [batches, queries, heads, dim] = type.inputShapes[0]!;
+  const keys = type.inputShapes[1]![1]!;
+  const kvHeads = type.inputShapes[1]![2]!;
+  const group = heads / kvHeads;
+  const q = query!;
+  const k = key!;
+  const v = value!;
+  const y = out!;
+  const index = (
+    b: number,
+    row: number,
+    head: number,
+    axis: number,
+    rows: number,
+    headCount: number,
+  ) => ((b * rows + row) * headCount + head) * dim + axis;
+
+  for (let b = 0; b < batches; b++) {
+    for (let n = 0; n < heads; n++) {
+      const kv = Math.floor(n / group);
+      for (let queryRow = 0; queryRow < queries; queryRow++) {
+        let maxScore = Number.NEGATIVE_INFINITY;
+        let sum = 0;
+        const acc = new Float64Array(dim);
+        for (let keyRow = 0; keyRow < keys; keyRow++) {
+          if (params.causal && keyRow > queryRow) continue;
+          let dot = 0;
+          for (let axis = 0; axis < dim; axis++) {
+            dot +=
+              q[index(b, queryRow, n, axis, queries, heads)]! *
+              k[index(b, keyRow, kv, axis, keys, kvHeads)]!;
+          }
+          const score = dot * params.scale;
+          const nextMax = Math.max(maxScore, score);
+          const alpha = Math.exp(maxScore - nextMax);
+          const weight = Math.exp(score - nextMax);
+          for (let axis = 0; axis < dim; axis++) {
+            acc[axis] =
+              acc[axis]! * alpha +
+              weight * v[index(b, keyRow, kv, axis, keys, kvHeads)]!;
+          }
+          sum = sum * alpha + weight;
+          maxScore = nextMax;
+        }
+        for (let axis = 0; axis < dim; axis++) {
+          const dest = index(b, queryRow, n, axis, queries, heads);
+          y[dest] = sum === 0 ? Number.NaN : acc[axis]! / sum;
+        }
+      }
+    }
+  }
 }
 
 function runSort(type: RoutineType, [x]: DataArray[], [y]: DataArray[]) {

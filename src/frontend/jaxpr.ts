@@ -175,7 +175,7 @@ export class JaxprEqn {
 
 /** Typed intermediate representation for traced computations. */
 export class Jaxpr implements FpHashable {
-  #hash?: bigint;
+  #hash?: number;
 
   constructor(
     readonly inBinders: Var[],
@@ -219,9 +219,13 @@ export class Jaxpr implements FpHashable {
    * to the same hash (and toString representation).
    */
   getHash(): bigint {
+    return BigInt(this.#getHash());
+  }
+
+  #getHash(): number {
     if (this.#hash !== undefined) return this.#hash;
     const hasher = new FpHash();
-    const varIds = new Map<Var, bigint>();
+    const varIds = new Map<Var, number>();
     const vi = (v: Var) => {
       if (varIds.has(v)) return varIds.get(v)!;
       const id = varIds.size + 1; // Start from 1, why not?
@@ -247,7 +251,7 @@ export class Jaxpr implements FpHashable {
   }
 
   hash(state: FpHash): void {
-    state.update(this.getHash());
+    state.update(this.#getHash());
   }
 
   /**
@@ -604,6 +608,10 @@ class JaxprTracer extends Tracer {
 
 /** Analogous to the 'DynamicJaxprTrace' class in JAX. */
 class JaxprTrace extends Trace {
+  allowsFusedAttention(): boolean {
+    return true;
+  }
+
   /** Register a Jaxpr argument with a given shape and return the tracer. */
   newArg(aval: ShapedArray): JaxprTracer {
     aval = ShapedArray.fromAval(aval);
@@ -1069,6 +1077,34 @@ export const abstractEvalRules: { [P in Primitive]: AbstractEvalRule<P> } = {
       );
     }
     return [ShapedArray.fromAval(real), ShapedArray.fromAval(real)];
+  },
+  [Primitive.DotProductAttention]([query, key, value]) {
+    if (
+      query.ndim !== 4 ||
+      key.ndim !== 4 ||
+      value.ndim !== 4 ||
+      !key.equals(value)
+    ) {
+      throw new TypeError(
+        `dot_product_attention: expected query [B,L,N,H] and matching key/value, ` +
+          `got ${query}, ${key}, ${value}`,
+      );
+    }
+    const [batch, , heads, dim] = query.shape;
+    const [keyBatch, , kvHeads, keyDim] = key.shape;
+    if (
+      keyBatch !== batch ||
+      keyDim !== dim ||
+      kvHeads < 1 ||
+      heads % kvHeads !== 0 ||
+      query.dtype !== key.dtype ||
+      !isFloatDtype(query.dtype)
+    ) {
+      throw new TypeError(
+        `dot_product_attention: shape or dtype mismatch, got ${query} vs ${key}`,
+      );
+    }
+    return [new ShapedArray(query.shape, query.dtype, false)];
   },
   [Primitive.Jit](args, { jaxpr }) {
     const { inTypes, outTypes } = typecheckJaxpr(jaxpr);
