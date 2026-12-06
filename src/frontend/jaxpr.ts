@@ -608,6 +608,10 @@ class JaxprTracer extends Tracer {
 
 /** Analogous to the 'DynamicJaxprTrace' class in JAX. */
 class JaxprTrace extends Trace {
+  allowsFusedAttention(): boolean {
+    return true;
+  }
+
   /** Register a Jaxpr argument with a given shape and return the tracer. */
   newArg(aval: ShapedArray): JaxprTracer {
     aval = ShapedArray.fromAval(aval);
@@ -1073,6 +1077,34 @@ export const abstractEvalRules: { [P in Primitive]: AbstractEvalRule<P> } = {
       );
     }
     return [ShapedArray.fromAval(real), ShapedArray.fromAval(real)];
+  },
+  [Primitive.DotProductAttention]([query, key, value]) {
+    if (
+      query.ndim !== 4 ||
+      key.ndim !== 4 ||
+      value.ndim !== 4 ||
+      !key.equals(value)
+    ) {
+      throw new TypeError(
+        `dot_product_attention: expected query [B,L,N,H] and matching key/value, ` +
+          `got ${query}, ${key}, ${value}`,
+      );
+    }
+    const [batch, , heads, dim] = query.shape;
+    const [keyBatch, , kvHeads, keyDim] = key.shape;
+    if (
+      keyBatch !== batch ||
+      keyDim !== dim ||
+      kvHeads < 1 ||
+      heads % kvHeads !== 0 ||
+      query.dtype !== key.dtype ||
+      !isFloatDtype(query.dtype)
+    ) {
+      throw new TypeError(
+        `dot_product_attention: shape or dtype mismatch, got ${query} vs ${key}`,
+      );
+    }
+    return [new ShapedArray(query.shape, query.dtype, false)];
   },
   [Primitive.Jit](args, { jaxpr }) {
     const { inTypes, outTypes } = typecheckJaxpr(jaxpr);

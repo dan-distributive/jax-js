@@ -3,8 +3,10 @@ import {
   devices,
   grad,
   init,
+  jit,
   nn,
   numpy as np,
+  random,
 } from "@jax-js/jax";
 import { beforeEach, expect, suite, test } from "vitest";
 
@@ -498,6 +500,63 @@ suite.each(devices)("device:%s", (device) => {
       const out = nn.dotProductAttention(query, key, value);
       expect(out.shape).toEqual([1, 2, 4, 2]);
     });
+
+    test.skipIf(device !== "webgpu").each([
+      {
+        name: "wide GQA with a partial query tile",
+        L: 19,
+        S: 13,
+        H: 129,
+        isCausal: true,
+      },
+      {
+        name: "d=128 tiled prefill with partial tiles",
+        L: 45,
+        S: 45,
+        H: 128,
+        isCausal: true,
+      },
+      {
+        name: "d=128 tiled causal prefill with more queries than keys",
+        L: 40,
+        S: 21,
+        H: 128,
+        isCausal: true,
+      },
+      {
+        name: "d=128 tiled non-causal prefill",
+        L: 37,
+        S: 23,
+        H: 128,
+        isCausal: false,
+      },
+      {
+        name: "split-KV with a partial key chunk",
+        L: 1,
+        S: 257,
+        H: 7,
+        isCausal: false,
+      },
+    ])(
+      "jitted $name matches the score matrix",
+      async ({ L, S, H, isCausal }) => {
+        const q = random.normal(random.key(0), [2, L, 6, H]);
+        const k = random.normal(random.key(1), [2, S, 2, H]);
+        const v = random.normal(random.key(2), [2, S, 2, H]);
+        const compose = (implementation: "fused" | "score-matrix") =>
+          jit((q: np.Array, k: np.Array, v: np.Array) =>
+            nn.dotProductAttention(q, k, v, {
+              implementation,
+              scale: 0.5,
+              isCausal,
+            }),
+          );
+        const fused = compose("fused")(q.ref, k.ref, v.ref);
+        const reference = compose("score-matrix")(q, k, v);
+        const error = await np.abs(fused.sub(reference)).max().jsAsync();
+        expect(error).toBeLessThanOrEqual(1e-3);
+      },
+    );
 
     test("attention is differentiable", () => {
       // Shape: [B=1, L=2, N=1, H=2]

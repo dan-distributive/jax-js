@@ -27,10 +27,13 @@ import {
   where,
   zerosLike,
 } from "./numpy";
+import { defaultDevice } from "../backend";
 import { eye, fudgeArray, tri } from "../frontend/array";
 import {
   type Axis,
+  dotProductAttention as dotProductAttentionPrim,
   erfc,
+  fusedAttentionTrace,
   promoteToFloat,
   type ReduceOpts,
   shrink,
@@ -444,6 +447,61 @@ export function oneHot(x: Array, numClasses: number): Array {
   return eye(numClasses, undefined, { device: x.device }).slice(x);
 }
 
+function canFuseAttention(
+  query: Array,
+  key: Array,
+  value: Array,
+  opts: {
+    implementation?: "auto" | "score-matrix" | "fused";
+    isCausal?: boolean;
+    bias?: ArrayLike;
+    mask?: ArrayLike;
+    localWindowSize?: number | [number, number];
+    querySeqLengths?: ArrayLike;
+    keyValueSeqLengths?: ArrayLike;
+  },
+): boolean {
+  if (
+    opts.implementation === "score-matrix" ||
+    opts.bias !== undefined ||
+    opts.mask !== undefined ||
+    opts.localWindowSize !== undefined ||
+    opts.querySeqLengths !== undefined ||
+    opts.keyValueSeqLengths !== undefined
+  ) {
+    return false;
+  }
+  if (
+    query.dtype !== DType.Float32 ||
+    key.dtype !== query.dtype ||
+    value.dtype !== query.dtype
+  ) {
+    return false;
+  }
+  const headDim = query.shape[3] ?? 0;
+  const queries = query.shape[1] ?? 0;
+  const keys = key.shape[1] ?? 0;
+  // Private vectors and the key tile have to fit the WebGPU minimums.
+  if (headDim < 1 || headDim > 256 || queries < 1 || keys < 1) return false;
+  if (!query.shape[0] || !key.shape[2]) return false;
+  // These thresholds come from the synchronized Quadro T1000 measurements.
+  const prefill = queries >= 128 && keys >= 128;
+  const fullCacheDecode = queries === 1 && keys >= 1024 && !opts.isCausal;
+  // d=128 prefill uses the cooperative tiled kernel, which beat the score
+  // matrix at every length from 32 to 512 for 16/8-head GQA (Qwen3-0.6B).
+  const autoFused =
+    headDim <= 64 ? prefill || fullCacheDecode : headDim === 128 && prefill;
+  if (opts.implementation !== "fused" && !autoFused) return false;
+  if (!fusedAttentionTrace([query, key, value])) return false;
+  const concrete = [query, key, value].filter(
+    (leaf): leaf is Array => leaf instanceof Array,
+  );
+  if (concrete.length > 0) {
+    return concrete.every((leaf) => leaf.device === "webgpu");
+  }
+  return defaultDevice() === "webgpu";
+}
+
 /**
  * Scaled dot product attention (SDPA).
  *
@@ -474,13 +532,18 @@ export function oneHot(x: Array, numClasses: number): Array {
  *   a boolean array broadcastable to `[B, N, L, S]`, where `true` indicates
  *   the element should take part in attention.
  * @param opts.scale - Scaling factor override, default is `1 / sqrt(H)`.
- * @param opts.isCausal - If true, applies a casual mask.
+ * @param opts.isCausal - If true, query position i can see key positions j <= i.
  * @param opts.querySeqLengths - Optional sequence lengths for the queries;
  *   shape `(B,)`. Taken from the beginning of the tensor.
  * @param opts.keyValueSeqLengths - Optional sequence lengths for the keys and
  *   values; shape `(B,)`. Taken from the beginning of the tensor.
  * @param opts.localWindowSize - If specified, applies a local attention window
  *   of the given size. Can be a single number or a tuple `[left, right]`.
+ *
+ * @param opts.implementation - "auto" (default) selects by shape. "score-matrix"
+ *   uses the einsum composition. "fused" prefers a WebGPU float32 kernel
+ *   when supported and falls back to the composition otherwise. Single-token
+ *   queries over an unmasked cache of at least 256 keys can use split-KV.
  *
  * @returns The result of the attention operation; shape is the same as query
  *   `[B, L, N, H]`, or `[L, N, H]` if `B` is omitted.
@@ -494,6 +557,7 @@ export function dotProductAttention(
     mask?: ArrayLike;
     scale?: number;
     isCausal?: boolean;
+    implementation?: "auto" | "score-matrix" | "fused";
     querySeqLengths?: ArrayLike;
     keyValueSeqLengths?: ArrayLike;
     localWindowSize?: number | [number, number];
@@ -541,10 +605,18 @@ export function dotProductAttention(
         `divisible by number of key/value heads K=${K} for GQA`,
     );
   const G = N / K; // number of query groups
+  const scale = opts.scale ?? 1 / Math.sqrt(H);
+  if (canFuseAttention(query, key, value, opts)) {
+    const out = dotProductAttentionPrim(query, key, value, {
+      scale,
+      causal: opts.isCausal === true,
+    });
+    return isRank3 ? (out.reshape([L, N, H]) as Array) : (out as Array);
+  }
+
   key = repeat(key, G, 2);
   value = repeat(value, G, 2);
 
-  const scale = opts.scale ?? 1 / Math.sqrt(H);
   let scores = einsum("BLNH,BSNH->BNLS", query, key).mul(scale);
   if (opts.bias !== undefined) {
     scores = scores.add(opts.bias);

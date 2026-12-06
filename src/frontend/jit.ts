@@ -789,6 +789,7 @@ const jitRules: { [P in Primitive]: JitRule<P> } = {
   [Primitive.LU]: routineNoJit(),
   [Primitive.JacobiEigh]: routineNoJit(),
   [Primitive.Fft]: routineNoJit(),
+  [Primitive.DotProductAttention]: routineNoJit(),
   [Primitive.Jit]() {
     throw new Error(
       "internal: Jit should have been flattened before JIT compilation",
